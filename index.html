@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Attendance Scanner</title>
+
+  <!-- Installable (PWA) basics -->
+  <link rel="manifest" href="data:application/json,{
+    &quot;name&quot;:&quot;Attendance Scanner&quot;,
+    &quot;short_name&quot;:&quot;Scanner&quot;,
+    &quot;display&quot;:&quot;standalone&quot;,
+    &quot;background_color&quot;:&quot;#ffffff&quot;,
+    &quot;theme_color&quot;:&quot;#ffffff&quot;,
+    &quot;icons&quot;:[]
+  }">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+
+  <style>
+    :root { --pad: clamp(12px, 3vw, 20px); font-synthesis-weight:none }
+    body { font-family: ui-sans-serif, system-ui, -apple-system; margin:0; background:#f7f7f7; color:#111 }
+    header { padding: var(--pad); font-weight:600; background:#fff; position:sticky; top:0; z-index:2; border-bottom:1px solid #eaeaea }
+    main { padding: var(--pad); display:grid; gap: var(--pad) }
+    #panel { background:#fff; padding: var(--pad); border-radius:16px; box-shadow: 0 1px 4px rgba(0,0,0,.06) }
+    #reader { width: 100%; max-width: 520px; aspect-ratio: 1 / 1; margin:auto; }
+    #status { font-weight:600; }
+    .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap }
+    select, button, input { font: inherit; padding:10px 12px; border-radius:12px; border:1px solid #ddd; background:#fff }
+    button.primary { background:#111; color:#fff; border:none }
+    .ok { color: #0a7a28 } .bad { color:#b00020 }
+    .muted { color:#666 }
+    code { background:#f0f0f0; padding:2px 6px; border-radius:6px }
+  </style>
+
+  <!-- QR library -->
+  <script src="https://unpkg.com/html5-qrcode@2.3.10/html5-qrcode.min.js"></script>
+</head>
+<body>
+  <header>Attendance Scanner</header>
+  <main>
+    <section id="panel">
+      <div class="row">
+        <label for="cameraSel">Camera</label>
+        <select id="cameraSel"></select>
+        <label for="session">Session</label>
+        <input id="session" placeholder="e.g., 2025-08-19 OPT-501-01" />
+        <button id="startBtn" class="primary">Start</button>
+        <button id="stopBtn">Stop</button>
+      </div>
+      <div id="reader"></div>
+      <p id="status" class="muted">Ready…</p>
+      <p class="muted">Tip: Add this to your Home Screen in Safari for a full-screen experience.</p>
+      <audio id="beep" preload="auto">
+        <source src="data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBIAAAABAAEAgD4AAIA+AAABAAgAZGF0YQAAAAA=" type="audio/wav">
+      </audio>
+    </section>
+
+    <section id="last">
+      <h3>Last scan</h3>
+      <div id="lastText" class="muted">—</div>
+    </section>
+  </main>
+
+<script>
+const WEBHOOK = "https://script.google.com/macros/s/AKfycbxDvdwGvzIoZH3xo64OZRQ3sHlHOuIo8-hGc_Ut3Dz8lzA7JilRW4OKJOkkkitr-v-H/exec"; // <- paste your /exec URL
+const STATUS = document.getElementById('status');
+const BEEP = document.getElementById('beep');
+const sessionInput = document.getElementById('session');
+const camSel = document.getElementById('cameraSel');
+const lastText = document.getElementById('lastText');
+
+let scanner, running = false, lastPostAt = 0;
+
+function setStatus(msg, good=null){
+  STATUS.textContent = msg;
+  STATUS.classList.remove('ok','bad','muted');
+  if (good === true) STATUS.classList.add('ok');
+  else if (good === false) STATUS.classList.add('bad');
+  else STATUS.classList.add('muted');
+}
+
+function parseParams(text){
+  // Expecting something like uiw://attend?id=STU_123&course=OPT-501&section=01&session=...
+  try {
+    const url = new URL(text.replace(/^([a-z+.-]+):\/\//i, 'https://'));
+    const q = url.searchParams;
+    return {
+      id: q.get('id') || '',
+      course: q.get('course') || '',
+      section: q.get('section') || '',
+      session: q.get('session') || '',
+      raw: text
+    };
+  } catch {
+    return { id:'', course:'', section:'', session:'', raw: text };
+  }
+}
+
+async function postAttendance(payload){
+  const device = navigator.userAgent;
+  const body = { ...payload, device };
+
+  const res = await fetch(WEBHOOK, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  let ok = res.ok, reason = '';
+  try {
+    const j = await res.json();
+    ok = j.ok ?? ok;
+    reason = j.reason ?? '';
+  } catch { /* ignore */ }
+  return { ok, reason };
+}
+
+async function startScanner(){
+  if (running) return;
+  running = true; setStatus('Starting camera…');
+  scanner = new Html5Qrcode("reader");
+  const cams = await Html5Qrcode.getCameras();
+  camSel.innerHTML = "";
+  cams.forEach((c, i) => camSel.add(new Option(c.label || `Camera ${i+1}`, c.id)));
+  const camId = camSel.value || cams?.[0]?.id;
+  if (!camId) { setStatus('No camera found', false); running = false; return; }
+
+  await scanner.start(
+    camId,
+    { fps: 12, qrbox: { width: 280, height: 280 } },
+    async (decodedText) => {
+      // Debounce posts (avoid multi-fire on same frame)
+      const now = Date.now();
+      if (now - lastPostAt < 500) return;
+      lastPostAt = now;
+
+      scanner.pause(true);
+      setStatus('Uploading…');
+      const params = parseParams(decodedText);
+      // Allow operator to override / inject session if missing in QR
+      if (!params.session && sessionInput.value.trim()) params.session = sessionInput.value.trim();
+      const { ok, reason } = await postAttendance(params);
+      lastText.textContent = decodedText;
+      if (ok) { BEEP.play?.(); setStatus('Recorded ✅', true); }
+      else { setStatus(`Not recorded ❌ — ${reason || 'server rejected'}`, false); }
+      setTimeout(()=>scanner.resume(), 650);
+    },
+    (err) => { /* frame scan errors ignored */ }
+  );
+  setStatus('Ready to scan');
+}
+
+async function stopScanner(){
+  if (!running) return;
+  running = false;
+  try { await scanner.stop(); } catch {}
+  try { await scanner.clear(); } catch {}
+  setStatus('Stopped');
+}
+
+document.getElementById('startBtn').addEventListener('click', startScanner);
+document.getElementById('stopBtn').addEventListener('click', stopScanner);
+camSel.addEventListener('change', async () => {
+  if (!running) return;
+  await stopScanner(); await startScanner();
+});
+
+// Lightweight service worker to enable offline shell & keep camera perms sticky
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register(URL.createObjectURL(new Blob([`
+    self.addEventListener('install', e => self.skipWaiting());
+    self.addEventListener('activate', e => self.clients.claim());
+    self.addEventListener('fetch', e => e.respondWith(fetch(e.request).catch(()=>new Response('', {status:200}))));
+  `], { type: 'text/javascript' })));
+}
+</script>
+</body>
+</html>
